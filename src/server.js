@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { config } from './config.js';
 import { pool, transaction } from './db.js';
-import { issueSession, requireAdmin, requireUser } from './auth.js';
+import { issueSession, requireAdmin, requireUser, issueMobileToken, mobileCustomer } from './auth.js';
 import { createAsaasPayment, ensureAsaasCustomer } from './asaas.js';
 
 const app = Fastify({logger:true});
@@ -41,6 +41,28 @@ app.get('/api/me',{preHandler:requireUser},async(req)=>{const {rows:[u]}=await p
 app.patch('/api/me',{preHandler:requireUser},async(req)=>{const b=parse(z.object({name:z.string().min(2).max(120),phone:z.string().max(20).optional().nullable(),companyName:z.string().max(160).optional().nullable(),stateRegistration:z.string().max(30).optional().nullable(),postalCode:z.string().max(12).optional().nullable(),street:z.string().max(180).optional().nullable(),addressNumber:z.string().max(20).optional().nullable(),complement:z.string().max(100).optional().nullable(),neighborhood:z.string().max(100).optional().nullable(),city:z.string().max(100).optional().nullable(),state:z.string().max(2).optional().nullable()}),req.body);const {rows:[u]}=await pool.query(`UPDATE users SET name=$1,phone=$2,company_name=$3,state_registration=$4,postal_code=$5,street=$6,address_number=$7,complement=$8,neighborhood=$9,city=$10,state=upper($11),updated_at=now() WHERE id=$12 RETURNING id,name,email,phone,company_name,state_registration,postal_code,street,address_number,complement,neighborhood,city,state`,[b.name,b.phone||null,b.companyName||null,b.stateRegistration||null,b.postalCode||null,b.street||null,b.addressNumber||null,b.complement||null,b.neighborhood||null,b.city||null,b.state||null,req.user.id]);return {user:u};});
 app.post('/api/me/password',{preHandler:requireUser},async(req,reply)=>{const b=parse(z.object({currentPassword:z.string().min(1),newPassword:z.string().min(10)}),req.body);const {rows:[u]}=await pool.query(`SELECT password_hash FROM users WHERE id=$1`,[req.user.id]);if(!u||!(await argon2.verify(u.password_hash,b.currentPassword)))return reply.code(400).send({error:'Senha atual incorreta.'});await pool.query(`UPDATE users SET password_hash=$1,updated_at=now() WHERE id=$2`,[await argon2.hash(b.newPassword),req.user.id]);return {ok:true};});
 app.get('/api/me/machines',{preHandler:requireUser},async(req)=>{const {rows}=await pool.query(`SELECT id,external_id,name,active,last_seen_at FROM machines WHERE customer_id=$1 ORDER BY created_at DESC`,[req.user.id]);return {machines:rows};});
+async function productionAccess(customerId, machineId, reply) {
+  reply.header('cache-control', 'no-store');
+  const { rows: [customer] } = await pool.query(`SELECT u.name, b.balance_meters FROM users u
+    JOIN customer_balances b ON b.user_id=u.id WHERE u.id=$1 AND u.active AND u.role='customer'`, [customerId]);
+  if (!customer) return reply.code(403).send({ error: 'Acesso exclusivo para clientes ativos.' });
+  const { rows: machines } = await pool.query(`SELECT id, name FROM machines
+    WHERE customer_id=$1 AND active AND ($2::uuid IS NULL OR id=$2) ORDER BY name, id`, [customerId, machineId ?? null]);
+  if (machineId && !machines.length) return reply.code(403).send({ error: 'Máquina indisponível para este cliente.' });
+  return { customer: { name: customer.name, balanceMeters: Number(customer.balance_meters), balanceScope: 'customer' }, machines };
+}
+app.get('/api/me/production-access', { preHandler: requireUser }, (req, reply) => productionAccess(req.user.id, null, reply));
+app.post('/api/me/mobile-token', { preHandler: requireUser }, async (req, reply) => {
+  reply.header('cache-control', 'no-store');
+  if (req.user.role !== 'customer') return reply.code(403).send({ error: 'Acesso exclusivo para clientes.' });
+  return { token: await issueMobileToken(req.user.id) };
+});
+app.get('/api/mobile/production-access/:machineId', async (req, reply) => {
+  reply.header('cache-control', 'no-store');
+  const id = await mobileCustomer(req.headers.authorization);
+  if (!id) return reply.code(401).send({ error: 'Token móvel inválido ou expirado.' });
+  return productionAccess(id, parse(z.uuid(), req.params.machineId), reply);
+});
 app.get('/api/ledger',{preHandler:requireUser},async(req)=>{const q=parse(z.object({page:z.coerce.number().int().min(1).default(1),limit:z.coerce.number().int().min(5).max(50).default(8)}),req.query);const offset=(q.page-1)*q.limit;const [{rows},{rows:[count]}]=await Promise.all([pool.query(`SELECT id,kind,meters,description,created_at FROM meter_ledger WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`,[req.user.id,q.limit,offset]),pool.query(`SELECT count(*)::int total FROM meter_ledger WHERE user_id=$1`,[req.user.id])]);const pages=Math.max(1,Math.ceil(count.total/q.limit));return {entries:rows,pagination:{page:q.page,limit:q.limit,total:count.total,pages,hasPrevious:q.page>1,hasNext:q.page<pages}};});
 app.get('/api/purchases',{preHandler:requireUser},async(req)=>{const {rows}=await pool.query(`SELECT id,meters,amount_cents,status,billing_type,invoice_url,due_date,created_at FROM purchases WHERE user_id=$1 ORDER BY created_at DESC`,[req.user.id]);return {purchases:rows};});
 app.post('/api/purchases',{preHandler:requireUser},async(req,reply)=>{
