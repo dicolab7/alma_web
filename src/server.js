@@ -111,6 +111,56 @@ app.post('/api/machines/consume',{preHandler:machine},async(req,reply)=>{const b
         error.statusCode=422;
         throw error;
       }
+      if (previous.metadata?.fabricationState === 'cancelled') return {accepted:false,code:'FABRICATION_CANCELLED'};
       return {accepted:true,duplicate:true};
     }const {rows:[bal]}=await c.query('SELECT balance_meters FROM customer_balances WHERE user_id=$1',[req.machine.customer_id]);if(Number(bal.balance_meters)<b.meters){const e=new Error('Saldo de metros insuficiente.');e.statusCode=409;throw e;}await c.query(`INSERT INTO meter_ledger(user_id,kind,meters,machine_id,idempotency_key,description,metadata) VALUES($1,'consumption',$2,$3,$4,'Consumo da perfiladeira',$5)`,[req.machine.customer_id,-b.meters,req.machine.id,`machine:${req.machine.id}:${b.eventId}`,b.source??{}]);await c.query('UPDATE machines SET last_seen_at=now() WHERE id=$1',[req.machine.id]);return {accepted:true,duplicate:false,balanceMeters:Math.round((Number(bal.balance_meters)-b.meters)*1000)/1000};});}catch(e){if(e.statusCode===409||e.statusCode===422)return reply.code(e.statusCode).send({error:e.message});throw e;}});
+// The original debit row is the serialization point for acceptance and refund.
+for (const action of ['accept', 'cancel']) {
+  app.post('/api/machines/fabrication-' + action, {preHandler: machine}, async (req, reply) => {
+    const body = parse(z.object({
+      orderId: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+      ...(action === 'accept' ? { claimId: z.uuid() } : {})
+    }), req.body);
+    const { id: machineId, customer_id: customerId } = req.machine;
+    const orderId = body.orderId.toLowerCase();
+    const key = 'machine:' + machineId + ':fabrication:' + orderId;
+    const result = await transaction(async db => {
+      await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [customerId]);
+      const { rows: [debit] } = await db.query(
+        "SELECT id, meters, metadata FROM meter_ledger WHERE idempotency_key=$1 AND machine_id=$2 AND user_id=$3 AND kind='consumption' FOR UPDATE",
+        [key, machineId, customerId]);
+      if (!debit || debit.metadata?.system !== 'fabrication-release' ||
+          debit.metadata.sha256 !== body.sha256 || Number(debit.meters) >= 0)
+        return { code: 'FABRICATION_NOT_FOUND' };
+      const state = debit.metadata.fabricationState;
+      if (action === 'accept') {
+        if (state === 'cancelled') return { code: 'FABRICATION_CANCELLED' };
+        if (state === 'accepted' && debit.metadata.claimId !== body.claimId)
+          return { code: 'FABRICATION_ALREADY_ACCEPTED' };
+        if (state !== 'accepted') {
+          await db.query('UPDATE meter_ledger SET metadata=metadata || $2::jsonb WHERE id=$1',
+            [debit.id, JSON.stringify({ fabricationState: 'accepted', claimId: body.claimId })]);
+        }
+        return { accepted: true };
+      }
+      if (state === 'accepted') return { code: 'FABRICATION_ALREADY_ACCEPTED' };
+      if (state !== 'approved' && state !== 'cancelled') return { code: 'FABRICATION_LEGACY_ORDER' };
+      if (state === 'approved') {
+        await db.query(`INSERT INTO meter_ledger(user_id,kind,meters,machine_id,idempotency_key,description,metadata)
+          VALUES($1,'refund',$2,$3,$4,'Estorno de ordem de fabricação',$5)`,
+          [customerId, -Number(debit.meters), machineId, key + ':refund',
+           { orderId, originalDebitId: debit.id, sha256: body.sha256 }]);
+        await db.query('UPDATE meter_ledger SET metadata=metadata || $2::jsonb WHERE id=$1',
+          [debit.id, JSON.stringify({ fabricationState: 'cancelled' })]);
+      }
+      const { rows: [balance] } = await db.query(
+        'SELECT balance_meters FROM customer_balances WHERE user_id=$1', [customerId]);
+      return { cancelled: true, refundedMeters: -Number(debit.meters), balanceMeters: Number(balance.balance_meters) };
+    });
+    if (result.code) return reply.code(result.code === 'FABRICATION_NOT_FOUND' ? 404 : 409).send(result);
+    return result;
+  });
+}
+
 await app.listen({port:config.WEB_PORT,host:'0.0.0.0'});
+
